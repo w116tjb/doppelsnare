@@ -360,6 +360,8 @@ class ReconWorker(threading.Thread):
                         vt_key=cfg["vt_key"],
                         abuseipdb_key=cfg["abuseipdb_key"],
                         brand_keywords=cfg["brand_keywords"],
+                        known_creation_date=target.get("creation_date"),
+                        known_registrar=target.get("registrar"),
                     )
             except Exception as exc:
                 self._log(f"  {domain}: recon failed — {type(exc).__name__}: {exc}")
@@ -868,10 +870,14 @@ class DoppelSnareGUI(tk.Tk):
         self._active_count += 1
         self.var_count.set(f"{self._active_count} active")
         # Remember it as a candidate recon target (first category wins).
+        # Carry the registration data the detection scan already gathered so
+        # recon can score domain age without a redundant lookup.
         self.detection_active_targets.append({
             "domain":         info["domain"],
             "detection_type": types.split(",")[0].strip(),
             "ip_addresses":   list(info.get("ip_addresses", [])),
+            "creation_date":  info.get("creation_date"),
+            "registrar":      info.get("registrar"),
         })
 
     def _show_variants(self, all_generated: dict[str, list[str]]) -> None:

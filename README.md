@@ -28,6 +28,7 @@ Deep-fingerprints the live domains DoppelSnare surfaces:
 - **TLS certificate inspection** — flags free/automated CAs (Let's Encrypt, ZeroSSL) and self-signed certs commonly favored by attackers
 - **HTTP fingerprinting** — technology detection including known phishing toolkits (GoPhish, Evilginx, etc.), login-form and credential-harvest detection
 - **Email security posture** — SPF/DKIM/DMARC analysis to gauge spoofing/BEC capability
+- **Domain registration age** — recently registered lookalikes score higher, since fresh registration is a hallmark of phishing infrastructure (reuses the date from the detection scan when available, else looks it up)
 - **Reputation checks** — VirusTotal and AbuseIPDB integration
 - **Screenshots** via headless Chromium for visual evidence — with configurable timeout, full-page capture, partial-render salvage, and a debug mode that surfaces the exact failure reason
 - **Aggregate risk scoring** (0–100) with an analyst-ready HTML report

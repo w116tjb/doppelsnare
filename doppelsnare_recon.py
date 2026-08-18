@@ -59,10 +59,12 @@ except ImportError:
 # and the resolver live there so a fix lands in one place for both scripts.
 from doppelsnare_common import (
     HAS_DNS,
+    registration_age_days,
     resolve as _dns_resolve,
     resolve_txt as _dns_txt,
     reverse_dns,
     socket_resolve as resolve_ip,
+    whois_lookup,
 )
 
 
@@ -172,6 +174,8 @@ def load_targets_from_baseline(filepath: str) -> list[dict]:
             "domain":         domain,
             "detection_type": info.get("detection_type", "Unknown"),
             "ip_addresses":   info.get("ip_addresses", []),
+            "creation_date":  info.get("creation_date"),
+            "registrar":      info.get("registrar"),
         })
     return targets
 
@@ -191,6 +195,8 @@ def load_targets_from_csv(filepath: str) -> list[dict]:
                     "domain":         d,
                     "detection_type": row.get("detection_type", "Unknown"),
                     "ip_addresses":   row.get("ip", "").split("|") if row.get("ip") else [],
+                    "creation_date":  row.get("creation_date") or None,
+                    "registrar":      row.get("registrar") or None,
                 })
     return targets
 
@@ -867,6 +873,25 @@ def calculate_risk(recon: dict) -> tuple[int, list[str]]:
         score += 10
         factors.append("TLS certificate fails chain validation")
 
+    # ── Domain registration age ──────────────────────────────────────────────
+    # Newly registered domains are a hallmark of phishing/fraud infrastructure;
+    # a legitimate brand's lookalike registered days ago is far more suspicious
+    # than one that has existed for years. Older/unknown ages add nothing.
+    age = recon.get("domain_age_days")
+    if age is not None:
+        if age < 30:
+            score += 20
+            factors.append(f"Domain registered {age} days ago — very recently")
+        elif age < 90:
+            score += 14
+            factors.append(f"Domain registered {age} days ago — recently")
+        elif age < 180:
+            score += 9
+            factors.append(f"Domain registered {age} days ago (under 6 months)")
+        elif age < 365:
+            score += 5
+            factors.append(f"Domain registered {age} days ago (under a year)")
+
     # ── HTTP Content ─────────────────────────────────────────────────────────
     http = recon.get("http", {})
     if http.get("has_login_form"):
@@ -966,8 +991,16 @@ def risk_label(score: int) -> str:
 
 def recon_domain(domain: str, detection_type: str, known_ips: list[str],
                  screenshot_dir: str | None, vt_key: str, abuseipdb_key: str,
-                 brand_keywords: list[str]) -> dict:
-    """Run the full recon pipeline on a single domain."""
+                 brand_keywords: list[str],
+                 known_creation_date: str | None = None,
+                 known_registrar: str | None = None) -> dict:
+    """Run the full recon pipeline on a single domain.
+
+    `known_creation_date` / `known_registrar` let callers pass registration
+    data already gathered by the detection engine (baseline / SIEM CSV / last
+    scan) to avoid a redundant lookup; when absent, recon looks it up itself so
+    the registration-age risk factor applies to ad-hoc targets too.
+    """
 
     print(f"\n  ┌─ {domain} [{detection_type}]")
 
@@ -979,6 +1012,18 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
     print(f"  │  Reverse DNS …", end="", flush=True)
     ptr = reverse_dns(primary_ip) if primary_ip else None
     print(f" {ptr or '—'}")
+
+    # Registration age — a freshly registered lookalike is a strong risk signal.
+    print(f"  │  Registration …", end="", flush=True)
+    creation_date = known_creation_date
+    registrar = known_registrar
+    if not creation_date:
+        reg = whois_lookup(domain)
+        creation_date = reg.get("creation_date")
+        registrar = registrar or reg.get("registrar")
+    age_days = registration_age_days(creation_date)
+    print(f" {creation_date or 'unknown'}"
+          + (f" ({age_days}d old)" if age_days is not None else ""))
 
     # Port scan
     print(f"  │  Port scan ({len(SCAN_PORTS)} ports) …", end="", flush=True)
@@ -1070,6 +1115,9 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
         "detection_type":  detection_type,
         "ip_addresses":    ips,
         "reverse_dns":     ptr,
+        "creation_date":   creation_date,
+        "domain_age_days": age_days,
+        "registrar":       registrar,
         "ports":           ports,
         "tls":             tls,
         "tls_validation":  tls_val,
@@ -1119,7 +1167,8 @@ def save_csv_summary(results: list[dict], filepath: str) -> None:
     """Save a one-row-per-domain CSV for SIEM import."""
     fields = [
         "domain", "detection_type", "risk_score", "risk_label",
-        "ip_addresses", "reverse_dns", "open_ports",
+        "ip_addresses", "reverse_dns",
+        "creation_date", "domain_age_days", "registrar", "open_ports",
         "tls_issuer", "tls_ca_risk", "tls_valid_chain", "cert_age_days",
         "http_status", "http_server", "page_title", "has_login_form",
         "suspicious_title", "technologies", "favicon_hash",
@@ -1140,6 +1189,9 @@ def save_csv_summary(results: list[dict], filepath: str) -> None:
                 "risk_label":          r["risk_label"],
                 "ip_addresses":        "|".join(r.get("ip_addresses", [])),
                 "reverse_dns":         r.get("reverse_dns") or "",
+                "creation_date":       r.get("creation_date") or "",
+                "domain_age_days":     r.get("domain_age_days") if r.get("domain_age_days") is not None else "",
+                "registrar":           r.get("registrar") or "",
                 "open_ports":          "|".join(str(p["port"]) for p in r.get("ports", [])),
                 "tls_issuer":          r.get("tls", {}).get("issuer") or "",
                 "tls_ca_risk":         r.get("tls", {}).get("ca_risk") or "",
@@ -1243,6 +1295,11 @@ def save_html_report(results: list[dict], filepath: str) -> None:
         spf_val = html.escape(email_info.get("spf") or "—")
         dmarc_val = html.escape(email_info.get("dmarc") or "—")
 
+        age_days = r.get("domain_age_days")
+        reg_age = f" ({age_days} days old)" if age_days is not None else ""
+        reg_str = html.escape((r.get("creation_date") or "unknown") + reg_age)
+        registrar_str = html.escape(r.get("registrar") or "—")
+
         detail_html += f"""
         <div id="detail-{i}" style="border:2px solid {color};border-radius:8px;
              padding:16px;margin-bottom:24px;background:#fff">
@@ -1250,6 +1307,7 @@ def save_html_report(results: list[dict], filepath: str) -> None:
                 <span style="font-size:0.7em;background:{color};color:#fff;
                       padding:2px 8px;border-radius:4px;margin-left:8px">{label} — {score}/100</span></h3>
             <p style="color:#666;margin-top:-8px">{dtype} | IPs: {ips_str} | rDNS: {html.escape(r.get('reverse_dns') or '—')}</p>
+            <p style="color:#666;margin-top:-4px">Registered: {reg_str} | Registrar: {registrar_str}</p>
 
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
                 <div>
@@ -1458,6 +1516,8 @@ examples:
             vt_key=args.vt_key or "",
             abuseipdb_key=args.abuseipdb_key or "",
             brand_keywords=brand_kw,
+            known_creation_date=target.get("creation_date"),
+            known_registrar=target.get("registrar"),
         )
         results.append(recon)
 

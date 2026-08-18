@@ -19,10 +19,15 @@ Depends only on the standard library plus optional dnspython — without it,
 resolution degrades to the OS resolver (A records only), exactly as before.
 """
 
+import json
+import re
 import socket
 import threading
+import urllib.error
+import urllib.request
+from datetime import datetime
 
-# ── Optional dependency ─────────────────────────────────────────────────────
+# ── Optional dependencies ────────────────────────────────────────────────────
 
 try:
     import dns.resolver
@@ -30,6 +35,12 @@ try:
     HAS_DNS = True
 except ImportError:
     HAS_DNS = False
+
+try:
+    import whois
+    HAS_WHOIS = True
+except ImportError:
+    HAS_WHOIS = False
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -156,3 +167,252 @@ def parse_domain(raw: str) -> tuple[str, str, str]:
             return ".".join(parts[:-2]), candidate_tld, raw
 
     return ".".join(parts[:-1]), parts[-1], raw
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  DOMAIN REGISTRATION (RDAP + WHOIS)
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Registration metadata (registrar, creation/updated dates) via a three-tier
+# fallback. Shared so both the detection engine (enrichment) and the recon
+# engine (registration-age risk scoring) use one implementation.
+#
+# Strategy (in priority order):
+#   1. RDAP over HTTPS (port 443) — structured JSON, modern standard. Uses
+#      per-TLD endpoints from a built-in table; unknown TLDs fall back to the
+#      rdap.org universal proxy.
+#   2. Raw socket WHOIS (port 43) — plain-text fallback for TLDs not on RDAP.
+#   3. python-whois library — last resort if both above fail.
+
+# RDAP base URLs for common TLDs  (trailing slash required)
+_RDAP_SERVERS: dict[str, str] = {
+    "com":      "https://rdap.verisign.com/com/v1/",
+    "net":      "https://rdap.verisign.com/net/v1/",
+    "org":      "https://rdap.publicinterestregistry.org/rdap/",
+    "info":     "https://rdap.afilias.net/rdap/",
+    "biz":      "https://rdap.nic.biz/",
+    "io":       "https://rdap.nic.io/",
+    "co":       "https://rdap.nic.co/",
+    "us":       "https://rdap.nic.us/",
+    "app":      "https://rdap.nic.google/",
+    "online":   "https://rdap.nic.online/",
+    "site":     "https://rdap.nic.site/",
+    "cloud":    "https://rdap.nic.cloud/",
+    "services": "https://rdap.nic.services/",
+    "support":  "https://rdap.nic.support/",
+}
+
+# WHOIS (port 43) servers — used when RDAP is unavailable
+_WHOIS_SERVERS: dict[str, str] = {
+    "com":      "whois.verisign-grs.com",
+    "net":      "whois.verisign-grs.com",
+    "org":      "whois.pir.org",
+    "info":     "whois.afilias.net",
+    "biz":      "whois.neulevel.biz",
+    "io":       "whois.nic.io",
+    "co":       "whois.nic.co",
+    "us":       "whois.nic.us",
+    "app":      "whois.nic.google",
+    "online":   "whois.nic.online",
+    "site":     "whois.nic.site",
+    "cloud":    "whois.nic.cloud",
+    "services": "whois.nic.services",
+    "support":  "whois.nic.support",
+}
+
+_PRIVACY_PLACEHOLDERS = frozenset({
+    "redacted for privacy", "not disclosed", "data protected",
+    "withheld for privacy", "gdpr masked", "contact privacy inc.",
+})
+
+
+def rdap_lookup(domain: str, timeout: int = 10) -> dict:
+    """
+    Query an RDAP endpoint (HTTPS) for registration metadata.
+    Returns a dict with registrar / creation_date / updated_date keys.
+    Falls back to rdap.org universal proxy if the TLD-specific server fails.
+    """
+    result: dict = {"registrar": None, "creation_date": None, "updated_date": None}
+    tld = domain.rsplit(".", 1)[-1].lower()
+
+    urls_to_try: list[str] = []
+    if tld in _RDAP_SERVERS:
+        urls_to_try.append(_RDAP_SERVERS[tld] + "domain/" + domain)
+    # Universal RDAP proxy as fallback (or primary for unknown TLDs)
+    urls_to_try.append(f"https://rdap.org/domain/{domain}")
+
+    for url in urls_to_try:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/rdap+json, application/json",
+                    "User-Agent": "doppelsnare/1.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data: dict = json.loads(resp.read())
+
+            # ── Registrar ────────────────────────────────────────────────────
+            for entity in data.get("entities", []):
+                if "registrar" in entity.get("roles", []):
+                    # vcardArray[1] holds the actual vCard properties
+                    vcard = entity.get("vcardArray", [None, []])[1]
+                    for prop in vcard:
+                        if prop[0] == "fn" and prop[3]:
+                            val = prop[3].strip()
+                            if val.lower() not in _PRIVACY_PLACEHOLDERS:
+                                result["registrar"] = val
+                            break
+                    if result["registrar"]:
+                        break
+
+            # ── Dates ────────────────────────────────────────────────────────
+            for event in data.get("events", []):
+                action = event.get("eventAction", "").lower()
+                date   = event.get("eventDate", "")
+                # Trim to YYYY-MM-DD for readability
+                short  = date[:10] if date else None
+                if action == "registration" and not result["creation_date"]:
+                    result["creation_date"] = short
+                elif action == "last changed" and not result["updated_date"]:
+                    result["updated_date"] = short
+
+            # If we got at least something useful, stop trying URLs
+            if any(result.values()):
+                return result
+
+        except (urllib.error.URLError, TimeoutError, ValueError,
+                KeyError, IndexError, TypeError, AttributeError):
+            # Expected failure modes when fetching/parsing an RDAP endpoint:
+            # network/HTTP errors (HTTPError subclasses URLError), timeouts,
+            # malformed JSON (JSONDecodeError subclasses ValueError), or an
+            # unexpected response shape. Move on to the next URL. Genuine code
+            # bugs (e.g. NameError) are deliberately NOT caught here.
+            continue
+
+    return result
+
+
+def _raw_whois(domain: str, server: str, port: int = 43, timeout: int = 10) -> str:
+    """Open a raw TCP connection to a WHOIS server and return the text response."""
+    try:
+        with socket.create_connection((server, port), timeout=timeout) as s:
+            s.sendall(f"{domain}\r\n".encode())
+            chunks: list[bytes] = []
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _whois_text_field(raw: str, *labels: str) -> str | None:
+    """Extract the first matching field value from plain-text WHOIS output."""
+    for label in labels:
+        m = re.search(
+            rf"^{re.escape(label)}\s*:\s*(.+)$",
+            raw, re.MULTILINE | re.IGNORECASE,
+        )
+        if m:
+            val = m.group(1).strip()
+            if val and val.lower() not in _PRIVACY_PLACEHOLDERS:
+                return val
+    return None
+
+
+def _whois_socket_lookup(domain: str) -> dict:
+    """Port-43 WHOIS lookup. Returns partial result dict."""
+    result: dict = {"registrar": None, "creation_date": None, "updated_date": None}
+    tld = domain.rsplit(".", 1)[-1].lower()
+
+    server = _WHOIS_SERVERS.get(tld)
+    if not server:
+        # Ask IANA for the authoritative WHOIS server
+        iana_raw = _raw_whois(tld, "whois.iana.org", timeout=8)
+        m = re.search(r"^whois:\s*(\S+)", iana_raw, re.MULTILINE | re.IGNORECASE)
+        if m:
+            server = m.group(1).strip()
+
+    if not server:
+        return result
+
+    raw = _raw_whois(domain, server)
+    if not raw:
+        return result
+
+    result["registrar"] = _whois_text_field(
+        raw, "Registrar", "registrar", "Sponsoring Registrar",
+    )
+    result["creation_date"] = _whois_text_field(
+        raw, "Creation Date", "Created On", "Created", "created",
+        "Registration Time", "Registered",
+    )
+    result["updated_date"] = _whois_text_field(
+        raw, "Updated Date", "Last Modified", "Last Updated On",
+        "Last Updated", "modified", "Last Update",
+    )
+    return result
+
+
+def whois_lookup(domain: str) -> dict:
+    """
+    Full registration metadata lookup with three-tier fallback:
+      1. RDAP (HTTPS / port 443) — structured JSON, preferred
+      2. Raw socket WHOIS (port 43) — plain-text fallback
+      3. python-whois library — last resort
+    Returns a dict with registrar / creation_date / updated_date keys (any of
+    which may be None).
+    """
+    # Tier 1: RDAP
+    result = rdap_lookup(domain)
+    if any(result.values()):
+        return result
+
+    # Tier 2: port-43 WHOIS
+    result = _whois_socket_lookup(domain)
+    if any(result.values()):
+        return result
+
+    # Tier 3: python-whois
+    if HAS_WHOIS:
+        try:
+            w = whois.whois(domain)
+            result["registrar"] = result["registrar"] or getattr(w, "registrar", None)
+            if not result["creation_date"]:
+                cd = getattr(w, "creation_date", None)
+                if isinstance(cd, list): cd = cd[0]
+                result["creation_date"] = str(cd) if cd else None
+            if not result["updated_date"]:
+                ud = getattr(w, "updated_date", None)
+                if isinstance(ud, list): ud = ud[0]
+                result["updated_date"] = str(ud) if ud else None
+        except Exception:
+            pass
+
+    return result
+
+
+def registration_age_days(creation_date: str | None, now: datetime | None = None) -> int | None:
+    """
+    Days between a domain's registration date and now.
+
+    Accepts the varied `creation_date` strings the lookups return — RDAP's
+    'YYYY-MM-DD', python-whois's 'YYYY-MM-DD HH:MM:SS', or any string that
+    begins with an ISO date. Returns None if no date can be parsed, and never
+    returns a negative age (a future-dated registration clamps to 0).
+    """
+    if not creation_date:
+        return None
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", str(creation_date))
+    if not m:
+        return None
+    try:
+        created = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    delta = (now or datetime.now()) - created
+    return max(delta.days, 0)
