@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+# setuptools >= 77 understands the PEP 639 SPDX `license` expression below.
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +9,8 @@ version = "1.1.0"
 description = "Detect and investigate fraudulent lookalike domains — generation, DNS/WHOIS enrichment, change tracking, and deep reconnaissance with SIEM-ready output."
 readme = "README.md"
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 keywords = [
     "security", "threat-intelligence", "phishing", "typosquatting",
     "homograph", "bitsquatting", "domain-monitoring", "brand-protection",

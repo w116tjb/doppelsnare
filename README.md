@@ -307,3 +307,9 @@ DoppelSnare is designed to run on a schedule for continuous monitoring:
 ## Disclaimer
 
 DoppelSnare is intended for **defensive security use** — protecting your own brand and infrastructure. Reconnaissance features (port scanning, HTTP probing) should only be run against domains you are authorized to investigate. Users are responsible for compliance with applicable laws and terms of service.
+
+## License
+
+DoppelSnare is open source under the [Apache License 2.0](LICENSE) — free to use, modify, and redistribute, including commercially, with an explicit patent grant. See [`LICENSE`](LICENSE) for the full terms.
+
+Copyright 2026 w116tjb.
