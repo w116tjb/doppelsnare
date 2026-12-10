@@ -27,6 +27,7 @@ import argparse
 import csv
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -36,7 +37,7 @@ import sys
 import time
 import concurrent.futures
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 # ── Optional dependencies ────────────────────────────────────────────────────
 
@@ -59,11 +60,17 @@ except ImportError:
 # and the resolver live there so a fix lands in one place for both scripts.
 from doppelsnare_common import (
     HAS_DNS,
+    csv_safe_row,
+    is_global_ip,
+    is_public_host,
+    normalise_target,
     registration_age_days,
     resolve as _dns_resolve,
     resolve_txt as _dns_txt,
     reverse_dns,
     socket_resolve as resolve_ip,
+    text_safe,
+    text_safe_or_none,
     whois_lookup,
 )
 
@@ -121,13 +128,31 @@ MEDIUM_RISK_CA = [
     "positivessl",
 ]
 
-# Content indicators of credential harvesting / phishing
+
+
+def _ca_regex(names: list[str]) -> re.Pattern:
+    """
+    Match CA names as whole tokens. Plain substring tests let two-character
+    intermediates such as "r3" or "e5" match inside unrelated issuer names.
+    """
+    return re.compile(
+        r"(?<![a-z0-9])(?:" + "|".join(re.escape(n) for n in names) + r")(?![a-z0-9])"
+    )
+
+
+_HIGH_RISK_CA_RE   = _ca_regex(HIGH_RISK_CA)
+_MEDIUM_RISK_CA_RE = _ca_regex(MEDIUM_RISK_CA)
+
+# Content indicators of credential harvesting / phishing.
+# Every quantifier that can span attacker-supplied text is bounded: the
+# unbounded forms ([^>]+, .*) made matching quadratic in the size of a
+# response the scanned host chooses.
 LOGIN_FORM_PATTERNS = [
-    r'<input[^>]+type=["\']?password',
-    r'<form[^>]+(?:login|signin|auth|credential)',
+    r'<input[^>]{1,500}type=["\']?password',
+    r'<form[^>]{1,500}(?:login|signin|auth|credential)',
     r'name=["\'](?:user|username|email|login|password|passwd|pass)["\']',
     r'placeholder=["\'](?:email|username|password|enter your)',
-    r'<button[^>]*>(?:log\s*in|sign\s*in|submit|verify|continue)<',
+    r'<button[^>]{0,200}>(?:log\s{0,5}in|sign\s{0,5}in|submit|verify|continue)<',
 ]
 
 # Suspicious page title patterns
@@ -146,12 +171,12 @@ TECH_SIGNATURES: dict[str, list[str]] = {
     "WordPress":     [r'wp-content', r'wp-includes', r'wordpress'],
     "Joomla":        [r'/media/joo', r'joomla'],
     "Drupal":        [r'Drupal|drupal\.js', r'/sites/default/'],
-    "PHP":           [r'X-Powered-By.*PHP', r'\.php'],
-    "ASP.NET":       [r'X-AspNet-Version', r'X-Powered-By.*ASP'],
-    "nginx":         [r'Server.*nginx'],
-    "Apache":        [r'Server.*Apache'],
-    "IIS":           [r'Server.*IIS', r'X-Powered-By.*ASP'],
-    "Cloudflare":    [r'Server.*cloudflare', r'cf-ray'],
+    "PHP":           [r'X-Powered-By[^\n]{0,200}PHP', r'\.php'],
+    "ASP.NET":       [r'X-AspNet-Version', r'X-Powered-By[^\n]{0,200}ASP'],
+    "nginx":         [r'Server[^\n]{0,200}nginx'],
+    "Apache":        [r'Server[^\n]{0,200}Apache'],
+    "IIS":           [r'Server[^\n]{0,200}IIS', r'X-Powered-By[^\n]{0,200}ASP'],
+    "Cloudflare":    [r'Server[^\n]{0,200}cloudflare', r'cf-ray'],
     "GoPhish":       [r'gophish', r'X-Gophish'],
     "Evilginx":      [r'evilginx'],
     "HiddenEye":     [r'hiddeneye'],
@@ -164,19 +189,67 @@ TECH_SIGNATURES: dict[str, list[str]] = {
 #  INPUT LOADING
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _clean_target(raw, source: str) -> str | None:
+    """
+    Validate one target string. Anything that is not a plain DNS hostname
+    (URLs, host:port, paths, IP literals, control characters …) is refused and
+    reported, never scanned: the string later becomes a URL authority, a
+    VirusTotal API path segment and terminal output.
+    """
+    host = normalise_target(raw)
+    if host is None:
+        shown = text_safe(raw, limit=80)
+        print(f"  [!] Skipping invalid target from {source}: {shown!r}")
+    return host
+
+
+def _clean_ips(values) -> list[str]:
+    """Keep only syntactically valid IP address literals."""
+    out: list[str] = []
+    if isinstance(values, str):
+        values = values.split("|")
+    if not isinstance(values, (list, tuple)):
+        return out
+    for v in values:
+        try:
+            out.append(str(ipaddress.ip_address(str(v).strip())))
+        except ValueError:
+            continue
+    return out
+
+
+def _target(domain: str, detection_type, ips=None,
+            creation_date=None, registrar=None) -> dict:
+    return {
+        "domain":         domain,
+        "detection_type": text_safe(detection_type or "Unknown", limit=60),
+        "ip_addresses":   _clean_ips(ips or []),
+        "creation_date":  text_safe_or_none(creation_date, limit=200),
+        "registrar":      text_safe_or_none(registrar, limit=200),
+    }
+
+
 def load_targets_from_baseline(filepath: str) -> list[dict]:
     """Load active domains from a DoppelSnare baseline JSON file."""
     with open(filepath, "r", encoding="utf-8") as fh:
         data = json.load(fh)
+    active = data.get("active_domains", {}) if isinstance(data, dict) else {}
+    if not isinstance(active, dict):
+        active = {}
+    seen: set[str] = set()
     targets = []
-    for domain, info in data.get("active_domains", {}).items():
-        targets.append({
-            "domain":         domain,
-            "detection_type": info.get("detection_type", "Unknown"),
-            "ip_addresses":   info.get("ip_addresses", []),
-            "creation_date":  info.get("creation_date"),
-            "registrar":      info.get("registrar"),
-        })
+    for raw, info in active.items():
+        if not isinstance(info, dict):
+            info = {}
+        domain = _clean_target(raw, "baseline")
+        if domain is None or domain in seen:
+            continue
+        seen.add(domain)
+        targets.append(_target(
+            domain, info.get("detection_type", "Unknown"),
+            info.get("ip_addresses", []),
+            info.get("creation_date"), info.get("registrar"),
+        ))
     return targets
 
 
@@ -184,37 +257,52 @@ def load_targets_from_csv(filepath: str) -> list[dict]:
     """Load active domains from a DoppelSnare SIEM CSV file."""
     seen: set[str] = set()
     targets = []
-    with open(filepath, "r", encoding="utf-8") as fh:
+    with open(filepath, "r", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         for row in reader:
-            d = row.get("domain", "")
-            active = row.get("is_active", "true").lower()
-            if d and d not in seen and active == "true":
-                seen.add(d)
-                targets.append({
-                    "domain":         d,
-                    "detection_type": row.get("detection_type", "Unknown"),
-                    "ip_addresses":   row.get("ip", "").split("|") if row.get("ip") else [],
-                    "creation_date":  row.get("creation_date") or None,
-                    "registrar":      row.get("registrar") or None,
-                })
+            raw = row.get("domain") or ""
+            active = (row.get("is_active") or "true").lower()
+            if not raw or active != "true":
+                continue
+            domain = _clean_target(raw, "CSV")
+            if domain is None or domain in seen:
+                continue
+            seen.add(domain)
+            targets.append(_target(
+                domain, row.get("detection_type") or "Unknown",
+                row.get("ip") or [],
+                row.get("creation_date"), row.get("registrar"),
+            ))
     return targets
 
 
 def load_targets_from_domains(domain_str: str) -> list[dict]:
     """Parse a comma-separated domain list."""
-    return [{"domain": d.strip(), "detection_type": "Manual", "ip_addresses": []}
-            for d in domain_str.split(",") if d.strip()]
+    targets = []
+    seen: set[str] = set()
+    for raw in domain_str.split(","):
+        if not raw.strip():
+            continue
+        domain = _clean_target(raw, "domain list")
+        if domain is not None and domain not in seen:
+            seen.add(domain)
+            targets.append(_target(domain, "Manual"))
+    return targets
 
 
 def load_targets_from_file(filepath: str) -> list[dict]:
     """Load one domain per line from a text file."""
     targets = []
-    with open(filepath, "r", encoding="utf-8") as fh:
+    seen: set[str] = set()
+    with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            d = line.strip().lower()
-            if d and not d.startswith("#"):
-                targets.append({"domain": d, "detection_type": "File", "ip_addresses": []})
+            raw = line.strip()
+            if not raw or raw.startswith("#"):
+                continue
+            domain = _clean_target(raw, "domain file")
+            if domain is not None and domain not in seen:
+                seen.add(domain)
+                targets.append(_target(domain, "File"))
     return targets
 
 
@@ -283,15 +371,28 @@ def tls_inspect(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
     Connect via TLS and inspect the certificate chain.
 
     Uses a two-pass strategy:
-      1. CERT_REQUIRED — gives a full parsed dict for valid certs.
+      1. CERT_REQUIRED — a handshake that only completes for a certificate
+         that chains to a trusted root and matches the hostname. When it
+         completes, the certificate and the "valid chain" verdict come from
+         this one connection.
       2. CERT_NONE + DER parsing via cryptography lib — handles self-signed,
          expired, and otherwise invalid certificates.
 
-    Returns issuer, subject, validity dates, SANs, self-signed flag,
-    protocol version, and a CA risk classification.
+    Everything in a certificate that did not verify is self-asserted by the
+    server, so such a certificate is never classified by its issuer name
+    (`ca_risk` is "unverified" or, if self-signed, "high").
+
+    `tls_served` records that a TLS server answered even when its certificate
+    could not be read, so risk scoring does not treat "refused to show a
+    parseable certificate" the same as "no TLS at all".
     """
     result: dict = {
         "available":      False,
+        "tls_served":     False,
+        "chain_verified": False,
+        "validation_error": None,
+        "parse_error":    None,
+        "fingerprint_sha256": None,
         "issuer":         None,
         "issuer_org":     None,
         "subject_cn":     None,
@@ -309,7 +410,9 @@ def tls_inspect(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
     }
 
     cert_dict: dict | None = None
+    der: bytes | None      = None
     protocol: str | None   = None
+    verified               = False
 
     # ── Pass 1: CERT_REQUIRED (valid chain) ──────────────────────────────────
     try:
@@ -317,54 +420,80 @@ def tls_inspect(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
         with socket.create_connection((domain, port), timeout=timeout) as raw:
             with ctx.wrap_socket(raw, server_hostname=domain) as s:
                 cert_dict = s.getpeercert(binary_form=False)
+                der       = s.getpeercert(binary_form=True)
                 protocol  = s.version()
-    except (ssl.SSLCertVerificationError, ssl.SSLError):
-        pass  # fall through to pass 2
-    except (socket.timeout, ConnectionRefusedError, OSError) as e:
-        result["error"] = f"Connection failed: {e}"
+                verified  = True
+                result["tls_served"] = True
+    except ssl.SSLCertVerificationError as e:
+        # The server got far enough to present a certificate we rejected.
+        result["tls_served"] = True
+        result["validation_error"] = text_safe(str(e), limit=300)
+    except ssl.SSLError as e:
+        result["validation_error"] = text_safe(f"TLS error: {e}", limit=300)
+    except (OSError, UnicodeError) as e:
+        result["error"] = text_safe(f"Connection failed: {e}", limit=300)
         return result
 
     # ── Pass 2: CERT_NONE + DER parse (invalid certs) ───────────────────────
-    if not cert_dict:
+    if not verified:
+        cert_dict = None
         try:
             ctx2 = ssl.create_default_context()
             ctx2.check_hostname = False
             ctx2.verify_mode    = ssl.CERT_NONE
             with socket.create_connection((domain, port), timeout=timeout) as raw:
                 with ctx2.wrap_socket(raw, server_hostname=domain) as s:
+                    result["tls_served"] = True
+                    protocol = s.version()
                     der = s.getpeercert(binary_form=True)
-                    protocol = protocol or s.version()
-                    if not der:
-                        return result
-                    cert_dict = _parse_der_cert(der)
-        except (socket.timeout, ConnectionRefusedError, OSError) as e:
-            result["error"] = f"Connection failed: {e}"
+        except (OSError, UnicodeError) as e:      # ssl.SSLError is an OSError
+            result["error"] = text_safe(f"TLS error: {e}", limit=300)
             return result
         except Exception as e:
-            result["error"] = f"TLS error: {e}"
+            result["error"] = text_safe(f"TLS error: {e}", limit=300)
             return result
+
+        if not der:
+            result["parse_error"] = "no certificate presented"
+        else:
+            cert_dict, parse_error = _parse_der_cert_detail(der)
+            result["parse_error"] = parse_error
+
+    result["protocol"]       = protocol
+    result["chain_verified"] = verified
+    if der:
+        result["fingerprint_sha256"] = hashlib.sha256(der).hexdigest()
 
     if not cert_dict:
         return result
 
     # ── Extract fields from the parsed cert dict ─────────────────────────────
     result["available"] = True
-    result["protocol"]  = protocol
 
-    subj = dict(x[0] for x in cert_dict.get("subject", ()))
-    iss  = dict(x[0] for x in cert_dict.get("issuer", ()))
+    try:
+        subj = dict(x[0] for x in cert_dict.get("subject", ()) if x)
+        iss  = dict(x[0] for x in cert_dict.get("issuer", ()) if x)
+    except (TypeError, ValueError, IndexError):
+        subj, iss = {}, {}
+        result["parse_error"] = result["parse_error"] or "malformed certificate name"
 
-    result["subject_cn"] = subj.get("commonName", "")
-    result["issuer"]     = iss.get("commonName", "")
-    result["issuer_org"] = iss.get("organizationName", "")
+    # Certificate text is written by the certificate's author.
+    result["subject_cn"] = text_safe(subj.get("commonName", ""), limit=200)
+    result["issuer"]     = text_safe(iss.get("commonName", ""), limit=200)
+    result["issuer_org"] = text_safe(iss.get("organizationName", ""), limit=200)
 
-    if subj == iss:
+    if subj and subj == iss:
         result["self_signed"] = True
 
     # SANs
     sans = []
-    for san_type, san_val in cert_dict.get("subjectAltName", ()):
+    for entry in list(cert_dict.get("subjectAltName", ()))[:200]:
+        try:
+            san_type, san_val = entry
+        except (TypeError, ValueError):
+            continue
         if san_type == "DNS":
+            san_val = text_safe(san_val, limit=255)
             sans.append(san_val)
             if san_val.startswith("*."):
                 result["wildcard"] = True
@@ -389,9 +518,9 @@ def tls_inspect(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
                     result[key_calc] = (dt - datetime.now(timezone.utc).replace(tzinfo=None)).days
                 break
             except ValueError:
-                result[key_date] = date_str
+                result[key_date] = text_safe(date_str, limit=40)
 
-    result["serial"] = cert_dict.get("serialNumber", "")
+    result["serial"] = text_safe(cert_dict.get("serialNumber", ""), limit=80)
 
     # CA risk classification
     issuer_lower = (result["issuer"] or "").lower()
@@ -400,9 +529,13 @@ def tls_inspect(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
 
     if result["self_signed"]:
         result["ca_risk"] = "high"
-    elif any(ca in combined for ca in HIGH_RISK_CA):
+    elif not verified:
+        # The issuer name of an unverified certificate is whatever its author
+        # typed; it must not earn the "standard" (or any CA-based) label.
+        result["ca_risk"] = "unverified"
+    elif _HIGH_RISK_CA_RE.search(combined):
         result["ca_risk"] = "elevated"
-    elif any(ca in combined for ca in MEDIUM_RISK_CA):
+    elif _MEDIUM_RISK_CA_RE.search(combined):
         result["ca_risk"] = "moderate"
     else:
         result["ca_risk"] = "standard"
@@ -410,51 +543,81 @@ def tls_inspect(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
     return result
 
 
-def _parse_der_cert(der: bytes) -> dict | None:
+def _parse_der_cert_detail(der: bytes) -> tuple[dict | None, str | None]:
     """
     Parse a DER-encoded certificate into the same dict format that
     ssl.getpeercert() returns, using the `cryptography` library.
+
+    Returns (cert_dict, error). Each optional part (names, dates, SANs) is
+    parsed on its own, so one malformed extension cannot hide the rest of the
+    certificate; `error` says what, if anything, could not be read.
     """
     try:
         from cryptography import x509 as cx509
         from cryptography.x509.oid import NameOID, ExtensionOID
-
-        cert = cx509.load_der_x509_certificate(der)
-
-        def _name_tuples(name: cx509.Name) -> tuple:
-            mapping = {
-                NameOID.COMMON_NAME:         "commonName",
-                NameOID.ORGANIZATION_NAME:   "organizationName",
-                NameOID.COUNTRY_NAME:        "countryName",
-                NameOID.STATE_OR_PROVINCE_NAME: "stateOrProvinceName",
-                NameOID.LOCALITY_NAME:       "localityName",
-            }
-            return tuple(
-                ((mapping.get(attr.oid, attr.oid.dotted_string), attr.value),)
-                for attr in name
-            )
-
-        result: dict = {
-            "subject":      _name_tuples(cert.subject),
-            "issuer":       _name_tuples(cert.issuer),
-            "serialNumber": format(cert.serial_number, "X"),
-            "notBefore":    cert.not_valid_before_utc.strftime("%Y-%m-%d %H:%M:%S"),
-            "notAfter":     cert.not_valid_after_utc.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-
-        # Subject Alternative Names
-        try:
-            san_ext = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
-            dns_names = san_ext.value.get_values_for_type(cx509.DNSName)
-            result["subjectAltName"] = tuple(("DNS", n) for n in dns_names)
-        except cx509.ExtensionNotFound:
-            result["subjectAltName"] = ()
-
-        return result
     except ImportError:
-        return None
+        return None, "cryptography library not installed"
+
+    try:
+        cert = cx509.load_der_x509_certificate(der)
+    except Exception as e:
+        return None, text_safe(f"unparseable certificate: {type(e).__name__}", limit=120)
+
+    problems: list[str] = []
+
+    def _name_tuples(name) -> tuple:
+        mapping = {
+            NameOID.COMMON_NAME:         "commonName",
+            NameOID.ORGANIZATION_NAME:   "organizationName",
+            NameOID.COUNTRY_NAME:        "countryName",
+            NameOID.STATE_OR_PROVINCE_NAME: "stateOrProvinceName",
+            NameOID.LOCALITY_NAME:       "localityName",
+        }
+        return tuple(
+            ((mapping.get(attr.oid, attr.oid.dotted_string), attr.value),)
+            for attr in name
+        )
+
+    result: dict = {"subject": (), "issuer": (), "serialNumber": "",
+                    "notBefore": "", "notAfter": "", "subjectAltName": ()}
+
+    for key, getter in (("subject", lambda: cert.subject),
+                        ("issuer",  lambda: cert.issuer)):
+        try:
+            result[key] = _name_tuples(getter())
+        except Exception:
+            problems.append(f"malformed {key}")
+
+    try:
+        result["serialNumber"] = format(cert.serial_number, "X")
     except Exception:
-        return None
+        problems.append("malformed serial")
+
+    # not_valid_*_utc exists from cryptography 42; fall back for older releases.
+    for key, attr in (("notBefore", "not_valid_before"),
+                      ("notAfter",  "not_valid_after")):
+        try:
+            dt = getattr(cert, attr + "_utc", None) or getattr(cert, attr)
+            result[key] = dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            problems.append(f"malformed {key}")
+
+    # Subject Alternative Names
+    try:
+        san_ext = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+        dns_names = san_ext.value.get_values_for_type(cx509.DNSName)
+        result["subjectAltName"] = tuple(("DNS", n) for n in dns_names)
+    except cx509.ExtensionNotFound:
+        pass
+    except Exception:
+        problems.append("malformed extensions")
+
+    return result, ("; ".join(problems) or None)
+
+
+def _parse_der_cert(der: bytes) -> dict | None:
+    """Compatibility wrapper around _parse_der_cert_detail()."""
+    return _parse_der_cert_detail(der)[0]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -462,7 +625,13 @@ def _parse_der_cert(der: bytes) -> dict | None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def tls_validate(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
-    """Test whether the certificate is actually valid (trusted chain)."""
+    """
+    Test whether the certificate is actually valid (trusted chain).
+
+    Standalone check on its own connection. recon_domain() does not use it:
+    it takes the verdict tls_inspect() recorded for the very handshake the
+    certificate was read from (see tls_validation_from()).
+    """
     result = {"valid_chain": False, "validation_error": None}
     ctx = ssl.create_default_context()
     try:
@@ -470,15 +639,168 @@ def tls_validate(domain: str, port: int = 443, timeout: float = 5.0) -> dict:
             with ctx.wrap_socket(raw, server_hostname=domain) as s:
                 result["valid_chain"] = True
     except ssl.SSLCertVerificationError as e:
-        result["validation_error"] = str(e)
+        result["validation_error"] = text_safe(str(e), limit=300)
     except Exception as e:
-        result["validation_error"] = str(e)
+        result["validation_error"] = text_safe(str(e), limit=300)
     return result
+
+
+def tls_validation_from(tls: dict) -> dict:
+    """The chain-validation verdict for the certificate tls_inspect() read."""
+    return {
+        "valid_chain":      bool(tls.get("chain_verified")),
+        "validation_error": tls.get("validation_error") or tls.get("error"),
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  RECON MODULE 4: HTTP FINGERPRINTING & CONTENT ANALYSIS
 # ══════════════════════════════════════════════════════════════════════════════
+
+# Limits for anything fetched from a scanned host. The host chooses how much it
+# sends, how slowly, and where it redirects, so each is bounded here.
+HTTP_MAX_BODY      = 2 * 1024 * 1024     # page bytes kept (after decompression)
+HTTP_MAX_FAVICON   = 512 * 1024
+HTTP_DEADLINE      = 20.0                # seconds for a page, all hops included
+HTTP_FAV_DEADLINE  = 10.0
+HTTP_MAX_REDIRECTS = 5
+_REDIRECT_CODES    = {301, 302, 303, 307, 308}
+
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/125.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _redirect_allowed(url: str, origin: str) -> bool:
+    """
+    May the scanner send a request to `url`, given that it set out to scan
+    `origin` (a URL, or a bare hostname)?
+
+    Only http/https, and only to a host that resolves exclusively to public
+    addresses. The one exception is the scanned host itself on a port the
+    scan already talks to (its own port, 80 or 443), so an ordinary
+    http -> https upgrade still works for a target the operator chose to scan
+    on a private address. This stops a scanned site from steering requests at
+    other loopback, private-network or cloud-metadata services reachable from
+    the analyst's machine.
+    """
+    try:
+        parts = urlparse(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port or _DEFAULT_PORTS.get(parts.scheme)
+        o = urlparse(origin if "://" in origin else f"https://{origin}")
+        o_host = (o.hostname or "").lower()
+        o_port = o.port
+    except ValueError:
+        return False
+    if parts.scheme not in _DEFAULT_PORTS or not host:
+        return False
+    if host == o_host and port in {o_port, 80, 443}:
+        return True
+    return is_public_host(host)
+
+
+def _read_bounded(resp, max_bytes: int, start: float, deadline: float) -> tuple[bytes, bool]:
+    """
+    Read at most `max_bytes` of a streamed response body, giving up when
+    `deadline` seconds have passed since `start`. Returns (body, truncated).
+    """
+    raw = resp.raw
+    reader = getattr(raw, "read1", None)     # urllib3 >= 2: returns as data arrives
+    chunks: list[bytes] = []
+    size = 0
+    truncated = False
+    try:
+        while True:
+            if time.monotonic() - start > deadline:
+                truncated = True
+                break
+            want = min(16384, max_bytes - size + 1)
+            chunk = (reader(want, decode_content=True) if reader
+                     else raw.read(want, decode_content=True))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > max_bytes:
+                truncated = True
+                break
+    except Exception:
+        # Stalled, reset, or undecodable stream: keep what arrived.
+        truncated = True
+    finally:
+        resp.close()
+    return b"".join(chunks)[:max_bytes], truncated
+
+
+def bounded_get(url: str, *, timeout: float = 10, deadline: float = HTTP_DEADLINE,
+                max_bytes: int = HTTP_MAX_BODY,
+                max_redirects: int = HTTP_MAX_REDIRECTS,
+                headers: dict | None = None) -> dict:
+    """
+    GET `url` with every remote-controlled dimension bounded.
+
+    Redirects are followed by hand so each Location can be vetted with
+    _redirect_allowed() before anything is sent to it. Returns a dict:
+      response, url (last URL requested), body, truncated,
+      chain [{url, status}], redirect_blocked (refused Location or None).
+    """
+    start = time.monotonic()
+    chain: list[dict] = []
+    current = url
+    while True:
+        remaining = deadline - (time.monotonic() - start)
+        if remaining <= 0:
+            raise _requests.exceptions.Timeout("overall deadline exceeded")
+        resp = _requests.get(
+            current,
+            timeout=max(0.5, min(timeout, remaining)),
+            allow_redirects=False,
+            verify=False,
+            stream=True,
+            headers=headers or _BROWSER_HEADERS,
+        )
+        location = resp.headers.get("Location")
+        if resp.status_code in _REDIRECT_CODES and location:
+            nxt = urljoin(current, location)
+            if len(chain) >= max_redirects or not _redirect_allowed(nxt, url):
+                resp.close()
+                return {"response": resp, "url": current, "body": b"",
+                        "truncated": False, "chain": chain,
+                        "redirect_blocked": nxt}
+            chain.append({"url": current, "status": resp.status_code})
+            resp.close()
+            current = nxt
+            continue
+        body, truncated = _read_bounded(resp, max_bytes, start, deadline)
+        return {"response": resp, "url": current, "body": body,
+                "truncated": truncated, "chain": chain, "redirect_blocked": None}
+
+
+def decode_body(body: bytes) -> str:
+    """
+    Decode a page as UTF-8, replacing what does not decode. The charset a
+    response declares is not honoured: Python ships codecs (unicode_escape,
+    punycode, utf-7 …) that let a server manufacture lone surrogates or burn
+    CPU, and every later use only needs approximate text.
+    """
+    return body.decode("utf-8", errors="replace")
+
+
+def header_text(headers, per_value: int = 512, total: int = 8192) -> str:
+    """Response headers as one capped `Name: value` line each."""
+    lines = []
+    for k, v in list(headers.items())[:100]:
+        lines.append(f"{str(k)[:100]}: {str(v)[:per_value]}".replace("\n", " "))
+    return "\n".join(lines)[:total]
+
 
 def http_fingerprint(domain: str, timeout: int = 10) -> dict:
     """
@@ -496,6 +818,8 @@ def http_fingerprint(domain: str, timeout: int = 10) -> dict:
         "final_url":        None,
         "status_code":      None,
         "redirect_chain":   [],
+        "redirect_blocked": None,
+        "truncated":        False,
         "server":           None,
         "powered_by":       None,
         "content_type":     None,
@@ -519,56 +843,63 @@ def http_fingerprint(domain: str, timeout: int = 10) -> dict:
     for scheme in ("https", "http"):
         url = f"{scheme}://{domain}"
         try:
-            resp = _requests.get(
-                url,
-                timeout=timeout,
-                allow_redirects=True,
-                verify=False,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                  "Chrome/125.0.0.0 Safari/537.36",
-                    "Accept": "text/html,application/xhtml+xml,*/*",
-                    "Accept-Language": "en-US,en;q=0.9",
-                },
-            )
+            # The whole exchange (all hops, whole body) gets a budget
+            # proportional to the caller's timeout, not one timeout per read.
+            fetched = bounded_get(url, timeout=timeout,
+                                  deadline=min(HTTP_DEADLINE, 2.0 * timeout))
+            resp    = fetched["response"]
+            raw_body = fetched["body"]
+
+            # Header values are written by the scanned host: cap and neutralise
+            # them once, here, so every later sink receives safe text.
+            def hdr(name: str, limit: int = 300):
+                value = resp.headers.get(name)
+                return None if value is None else text_safe(value, limit=limit)
 
             result["reachable"]      = True
-            result["final_url"]      = resp.url
+            result["error"]          = None
+            result["final_url"]      = text_safe(fetched["url"], limit=2000)
             result["status_code"]    = resp.status_code
-            result["server"]         = resp.headers.get("Server", "")
-            result["powered_by"]     = resp.headers.get("X-Powered-By", "")
-            result["content_type"]   = resp.headers.get("Content-Type", "")
-            result["content_length"] = len(resp.content)
-            result["headers_raw"]    = dict(resp.headers)
+            result["server"]         = hdr("Server") or ""
+            result["powered_by"]     = hdr("X-Powered-By") or ""
+            result["content_type"]   = hdr("Content-Type") or ""
+            result["content_length"] = len(raw_body)
+            result["truncated"]      = fetched["truncated"]
+            result["headers_raw"]    = {
+                text_safe(k, limit=100): text_safe(v, limit=512)
+                for k, v in list(resp.headers.items())[:100]
+            }
 
             # Redirect chain
             result["redirect_chain"] = [
-                {"url": r.url, "status": r.status_code}
-                for r in resp.history
+                {"url": text_safe(r["url"], limit=2000), "status": r["status"]}
+                for r in fetched["chain"]
             ]
+            if fetched["redirect_blocked"]:
+                result["redirect_blocked"] = text_safe(
+                    fetched["redirect_blocked"], limit=2000)
 
             # Security headers (absence is notable)
             sec_headers = {}
-            for hdr in ("Strict-Transport-Security", "X-Frame-Options",
-                        "X-Content-Type-Options", "Content-Security-Policy",
-                        "X-XSS-Protection", "Referrer-Policy",
-                        "Permissions-Policy"):
-                sec_headers[hdr] = resp.headers.get(hdr, None)
+            for name in ("Strict-Transport-Security", "X-Frame-Options",
+                         "X-Content-Type-Options", "Content-Security-Policy",
+                         "X-XSS-Protection", "Referrer-Policy",
+                         "Permissions-Policy"):
+                sec_headers[name] = hdr(name, limit=512)
             result["security_headers"] = sec_headers
 
-            body = resp.text[:50000]   # Limit for analysis
+            body = decode_body(raw_body[:200000])[:50000]   # Limit for analysis
             # Expose the fetched body (lower-cased) so downstream checks
             # (e.g. brand-keyword detection) can reuse it instead of
             # issuing a second HTTP GET for the same page.
             result["page_text_lower"] = body.lower()
 
             # Page title
-            title_match = re.search(r'<title[^>]*>(.*?)</title>',
+            title_match = re.search(r'<title[^>]{0,200}>(.{0,300}?)</title>',
                                     body, re.IGNORECASE | re.DOTALL)
             if title_match:
                 title = title_match.group(1).strip()
-                title = re.sub(r'\s+', ' ', title)[:200]
+                title = text_safe(re.sub(r'\s+', ' ', title)[:200])
                 result["title"] = title
                 # Check for suspicious titles
                 for pat in SUSPICIOUS_TITLE_PATTERNS:
@@ -579,8 +910,7 @@ def http_fingerprint(domain: str, timeout: int = 10) -> dict:
             # Login form detection
             indicators = []
             for pat in LOGIN_FORM_PATTERNS:
-                matches = re.findall(pat, body, re.IGNORECASE)
-                if matches:
+                if re.search(pat, body, re.IGNORECASE):
                     indicators.append(pat.split(r'["\']')[0][:40])
             if indicators:
                 result["has_login_form"]   = True
@@ -588,7 +918,7 @@ def http_fingerprint(domain: str, timeout: int = 10) -> dict:
 
             # Technology detection
             techs = []
-            combined_text = str(resp.headers) + "\n" + body[:20000]
+            combined_text = header_text(resp.headers) + "\n" + body[:20000]
             for tech, patterns in TECH_SIGNATURES.items():
                 for pat in patterns:
                     if re.search(pat, combined_text, re.IGNORECASE):
@@ -596,14 +926,19 @@ def http_fingerprint(domain: str, timeout: int = 10) -> dict:
                         break
             result["technologies"] = techs
 
-            # Favicon hash (useful for clone detection)
+            # Favicon hash (useful for clone detection). Skipped when the
+            # page itself had to be cut off: a host that stalls or floods one
+            # request is not given a second one to do it again.
             try:
-                fav_url = f"{scheme}://{domain}/favicon.ico"
-                fav_resp = _requests.get(fav_url, timeout=5, verify=False)
-                if fav_resp.status_code == 200 and len(fav_resp.content) > 0:
-                    result["favicon_hash"] = hashlib.md5(
-                        fav_resp.content
-                    ).hexdigest()
+                if fetched["truncated"]:
+                    raise _requests.exceptions.Timeout("page truncated")
+                fav = bounded_get(f"{scheme}://{domain}/favicon.ico",
+                                  timeout=min(5, timeout),
+                                  deadline=min(HTTP_FAV_DEADLINE, 2.0 * timeout),
+                                  max_bytes=HTTP_MAX_FAVICON)
+                if (fav["response"].status_code == 200 and fav["body"]
+                        and not fav["truncated"] and not fav["redirect_blocked"]):
+                    result["favicon_hash"] = hashlib.md5(fav["body"]).hexdigest()
             except Exception:
                 pass
 
@@ -615,7 +950,7 @@ def http_fingerprint(domain: str, timeout: int = 10) -> dict:
             result["error"] = f"Timeout on {scheme}"
             continue
         except Exception as e:
-            result["error"] = str(e)
+            result["error"] = text_safe(str(e), limit=300)
             continue
 
     return result
@@ -651,19 +986,21 @@ def email_security(domain: str) -> dict:
     # SPF
     for txt in _dns_txt(domain):
         if txt.startswith("v=spf1"):
-            result["spf"] = txt
+            result["spf"] = text_safe(txt, limit=1000)
             result["spf_present"] = True
             break
 
     # DMARC
     for txt in _dns_txt(f"_dmarc.{domain}"):
         if txt.startswith("v=DMARC1"):
-            result["dmarc"] = txt
+            result["dmarc"] = text_safe(txt, limit=1000)
             result["dmarc_present"] = True
-            # Extract policy
-            m = re.search(r'p=(\w+)', txt)
+            # Extract the p= tag itself. An unanchored 'p=' also matches the
+            # tail of 'sp=', letting a record with only a subdomain policy be
+            # read as an enforced domain policy.
+            m = re.search(r'(?:^|;)\s*p\s*=\s*(\w{1,20})', txt)
             if m:
-                result["dmarc_policy"] = m.group(1)
+                result["dmarc_policy"] = m.group(1).lower()
             break
 
     # DKIM — probe common selectors
@@ -681,7 +1018,7 @@ def email_security(domain: str) -> dict:
     # MX
     mx = _dns_resolve(domain, "MX")
     result["mx_present"] = bool(mx)
-    result["mx_records"] = mx
+    result["mx_records"] = [text_safe(m, limit=300) for m in mx[:50]]
 
     # Assessment
     if result["mx_present"] and not result["spf_present"] and not result["dmarc_present"]:
@@ -727,11 +1064,20 @@ def check_virustotal(domain: str, api_key: str) -> dict:
     if not HAS_REQUESTS or not api_key:
         return result
 
+    # The request carries the operator's API key. Only a validated hostname,
+    # percent-encoded as a single path segment, may be placed in the URL, and
+    # the key is never re-sent to wherever a redirect points.
+    host = normalise_target(domain)
+    if host is None:
+        result["error"] = "invalid domain — not sent to VirusTotal"
+        return result
+
     try:
         resp = _requests.get(
-            f"https://www.virustotal.com/api/v3/domains/{domain}",
+            "https://www.virustotal.com/api/v3/domains/" + quote(host, safe=""),
             headers={"x-apikey": api_key},
             timeout=15,
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             data = resp.json().get("data", {}).get("attributes", {})
@@ -748,7 +1094,7 @@ def check_virustotal(domain: str, api_key: str) -> dict:
         else:
             result["error"] = f"HTTP {resp.status_code}"
     except Exception as e:
-        result["error"] = str(e)
+        result["error"] = text_safe(str(e), limit=300)
 
     return result
 
@@ -768,26 +1114,33 @@ def check_abuseipdb(ip: str, api_key: str) -> dict:
         return result
 
     try:
+        ip = str(ipaddress.ip_address(str(ip).strip()))
+    except ValueError:
+        result["error"] = "invalid IP address — not sent to AbuseIPDB"
+        return result
+
+    try:
         resp = _requests.get(
             "https://api.abuseipdb.com/api/v2/check",
             params={"ipAddress": ip, "maxAgeInDays": 90},
             headers={"Key": api_key, "Accept": "application/json"},
             timeout=15,
+            allow_redirects=False,
         )
         if resp.status_code == 200:
             data = resp.json().get("data", {})
             result["available"]     = True
             result["abuse_score"]   = data.get("abuseConfidenceScore", 0)
             result["total_reports"] = data.get("totalReports", 0)
-            result["country"]       = data.get("countryCode", "")
-            result["isp"]           = data.get("isp", "")
-            result["usage_type"]    = data.get("usageType", "")
+            result["country"]       = text_safe(data.get("countryCode") or "", limit=10)
+            result["isp"]           = text_safe(data.get("isp") or "", limit=200)
+            result["usage_type"]    = text_safe(data.get("usageType") or "", limit=200)
         elif resp.status_code == 429:
             result["error"] = "Rate limited"
         else:
             result["error"] = f"HTTP {resp.status_code}"
     except Exception as e:
-        result["error"] = str(e)
+        result["error"] = text_safe(str(e), limit=300)
 
     return result
 
@@ -804,6 +1157,25 @@ def capture_screenshot(domain: str, output_dir: str,
     """
     if not HAS_PLAYWRIGHT:
         return None
+
+    host = normalise_target(domain)
+    if host is None:
+        return None
+    domain = host
+
+    def _vet_request(route) -> None:
+        # Applied to every request the page makes, redirects included: the
+        # browser may talk to the scanned host and to public hosts, nothing
+        # else (no file:, no loopback / private / metadata addresses whose
+        # content would end up embedded in the report as a screenshot).
+        try:
+            ok = _redirect_allowed(route.request.url, domain)
+        except Exception:
+            ok = False
+        if ok:
+            route.continue_()
+        else:
+            route.abort()
 
     os.makedirs(output_dir, exist_ok=True)
     safe_name = re.sub(r'[^\w\-.]', '_', domain)
@@ -823,6 +1195,7 @@ def capture_screenshot(domain: str, output_dir: str,
                     "AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"
                 ),
             )
+            context.route("**/*", _vet_request)
             page = context.new_page()
             # Try HTTPS first, fallback to HTTP
             for scheme in ("https", "http"):
@@ -864,14 +1237,27 @@ def calculate_risk(recon: dict) -> tuple[int, list[str]]:
     elif tls.get("ca_risk") == "elevated":
         score += 12
         factors.append(f"Free/automated CA: {tls.get('issuer', 'unknown')}")
+    elif tls.get("ca_risk") == "unverified":
+        factors.append("Certificate issuer is self-asserted (chain not verified)")
     if tls.get("cert_age_days") is not None and tls["cert_age_days"] < 30:
         score += 10
         factors.append(f"Certificate issued {tls['cert_age_days']} days ago")
 
+    # A host that speaks TLS but whose certificate cannot be read, or that
+    # drops the inspection handshake, must not score better than one that
+    # presents an ordinary invalid certificate: both conditions are entirely
+    # under the host's control.
     validation = recon.get("tls_validation", {})
-    if tls.get("available") and not validation.get("valid_chain"):
+    tls_served = bool(tls.get("available") or tls.get("tls_served"))
+    if tls_served and not validation.get("valid_chain"):
         score += 10
         factors.append("TLS certificate fails chain validation")
+    if tls.get("tls_served") and not tls.get("available"):
+        score += 15
+        factors.append("TLS served but certificate withheld or unparseable")
+    elif tls.get("parse_error"):
+        score += 5
+        factors.append(f"Malformed certificate: {tls['parse_error']}")
 
     # ── Domain registration age ──────────────────────────────────────────────
     # Newly registered domains are a hallmark of phishing/fraud infrastructure;
@@ -899,7 +1285,7 @@ def calculate_risk(recon: dict) -> tuple[int, list[str]]:
         factors.append("Login / credential form detected on page")
     if http.get("suspicious_title"):
         score += 15
-        factors.append(f"Suspicious page title: \"{http.get('title', '')[:60]}\"")
+        factors.append(f"Suspicious page title: \"{(http.get('title') or '')[:60]}\"")
 
     # Phishing toolkit detection
     phish_tools = {"GoPhish", "Evilginx", "HiddenEye", "SocialFish", "King Phisher"}
@@ -914,6 +1300,10 @@ def calculate_risk(recon: dict) -> tuple[int, list[str]]:
     if len(missing) >= 5 and http.get("reachable"):
         score += 5
         factors.append(f"Missing {len(missing)}/7 standard security headers")
+    if http.get("redirect_blocked"):
+        score += 10
+        factors.append("Redirects to a non-public or non-HTTP destination "
+                       f"(not followed): {http['redirect_blocked'][:80]}")
 
     # ── Email Security ───────────────────────────────────────────────────────
     email = recon.get("email_security", {})
@@ -1002,6 +1392,19 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
     the registration-age risk factor applies to ad-hoc targets too.
     """
 
+    # Every later step turns this string into a URL authority, an API path
+    # segment or terminal output, so it must be a plain hostname whatever the
+    # caller (CLI loader, GUI, library use) passed in.
+    host = normalise_target(domain)
+    if host is None:
+        raise ValueError(
+            f"not a valid hostname: {text_safe(domain, limit=80)!r}")
+    domain = host
+    detection_type  = text_safe(detection_type or "Unknown", limit=60)
+    known_ips       = _clean_ips(known_ips or [])
+    known_creation_date = text_safe_or_none(known_creation_date, limit=200)
+    known_registrar     = text_safe_or_none(known_registrar, limit=200)
+
     print(f"\n  ┌─ {domain} [{detection_type}]")
 
     # Resolve IPs if not already known
@@ -1034,7 +1437,8 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
     # TLS inspection
     print(f"  │  TLS certificate …", end="", flush=True)
     tls = tls_inspect(domain)
-    tls_val = tls_validate(domain)
+    # Verdict for the same handshake the certificate was read from.
+    tls_val = tls_validation_from(tls)
     if tls["available"]:
         ca = tls["issuer"] or "unknown"
         risk_tag = f" [{tls['ca_risk']}]" if tls["ca_risk"] else ""
@@ -1065,7 +1469,7 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
             if kw.lower() in body_lower:
                 brand_hits.append(kw)
     if brand_hits:
-        print(f"  │  Brand keywords … {', '.join(brand_hits[:5])}")
+        print(f"  │  Brand keywords … {text_safe(', '.join(brand_hits[:5]), limit=200)}")
 
     # Email security
     print(f"  │  Email security …", end="", flush=True)
@@ -1093,7 +1497,7 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
         if abuseipdb.get("available"):
             print(f" score={abuseipdb['abuse_score']}%, "
                   f"reports={abuseipdb['total_reports']}, "
-                  f"ISP={abuseipdb.get('isp','?')}")
+                  f"ISP={text_safe(abuseipdb.get('isp') or '?', limit=80)}")
         else:
             print(f" {abuseipdb.get('error', 'unavailable')}")
 
@@ -1123,7 +1527,7 @@ def recon_domain(domain: str, detection_type: str, known_ips: list[str],
         "tls_validation":  tls_val,
         "http":            http,
         "email_security":  email,
-        "brand_keywords":  brand_hits,
+        "brand_keywords":  [text_safe(k, limit=80) for k in brand_hits],
         "virustotal":      vt,
         "abuseipdb":       abuseipdb,
         "screenshot":      screenshot_path,
@@ -1155,7 +1559,9 @@ def save_json_report(results: list[dict], filepath: str) -> None:
         "total":      len(results),
         "results":    results,
     }
-    with open(filepath, "w", encoding="utf-8") as fh:
+    # backslashreplace: a report must never be lost (or left half-written)
+    # because one remote-supplied character cannot be encoded.
+    with open(filepath, "w", encoding="utf-8", errors="backslashreplace") as fh:
         json.dump(report, fh, indent=2, default=str, ensure_ascii=False)
 
 
@@ -1178,11 +1584,14 @@ def save_csv_summary(results: list[dict], filepath: str) -> None:
         "brand_keywords_found", "risk_factors",
         "screenshot",
     ]
-    with open(filepath, "w", newline="", encoding="utf-8") as fh:
+    with open(filepath, "w", newline="", encoding="utf-8",
+              errors="backslashreplace") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         writer.writeheader()
         for r in results:
-            writer.writerow({
+            # csv_safe_row: almost every cell is text chosen by the scanned
+            # host, and the file is meant to be opened in a spreadsheet.
+            writer.writerow(csv_safe_row({
                 "domain":              r["domain"],
                 "detection_type":      r["detection_type"],
                 "risk_score":          r["risk_score"],
@@ -1215,7 +1624,7 @@ def save_csv_summary(results: list[dict], filepath: str) -> None:
                 "brand_keywords_found":"|".join(r.get("brand_keywords", [])),
                 "risk_factors":        " | ".join(r.get("risk_factors", [])),
                 "screenshot":          r.get("screenshot") or "",
-            })
+            }))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1382,7 +1791,7 @@ def save_html_report(results: list[dict], filepath: str) -> None:
 </p>
 </body></html>"""
 
-    with open(filepath, "w", encoding="utf-8") as fh:
+    with open(filepath, "w", encoding="utf-8", errors="backslashreplace") as fh:
         fh.write(page_html)
 
 
@@ -1459,6 +1868,13 @@ examples:
 
     args = ap.parse_args()
 
+    # Never let an unencodable character abort a run part-way through.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+
     print(BANNER)
 
     # ── Dependency check ─────────────────────────────────────────────────────
@@ -1499,27 +1915,35 @@ examples:
     brand_kw = []
     if args.brand_keywords:
         brand_kw = [w.strip() for w in args.brand_keywords.split(",") if w.strip()]
-        print(f"  Brand keywords: {', '.join(brand_kw)}")
+        print(f"  Brand keywords: {text_safe(', '.join(brand_kw), limit=300)}")
 
     print(f"\n  Scanning {len(targets)} domain(s) …")
     print(f"  {'═' * 60}")
 
     # ── Run recon ────────────────────────────────────────────────────────────
     results: list[dict] = []
+    failed: list[tuple[str, str]] = []
     use_vt = bool(args.vt_key)
     for idx, target in enumerate(targets):
-        recon = recon_domain(
-            domain=target["domain"],
-            detection_type=target["detection_type"],
-            known_ips=target.get("ip_addresses", []),
-            screenshot_dir=args.screenshots,
-            vt_key=args.vt_key or "",
-            abuseipdb_key=args.abuseipdb_key or "",
-            brand_keywords=brand_kw,
-            known_creation_date=target.get("creation_date"),
-            known_registrar=target.get("registrar"),
-        )
-        results.append(recon)
+        # One hostile or broken target must not cost the operator the results
+        # for every other target: record the failure and carry on.
+        try:
+            recon = recon_domain(
+                domain=target["domain"],
+                detection_type=target["detection_type"],
+                known_ips=target.get("ip_addresses", []),
+                screenshot_dir=args.screenshots,
+                vt_key=args.vt_key or "",
+                abuseipdb_key=args.abuseipdb_key or "",
+                brand_keywords=brand_kw,
+                known_creation_date=target.get("creation_date"),
+                known_registrar=target.get("registrar"),
+            )
+            results.append(recon)
+        except Exception as exc:
+            reason = text_safe(f"{type(exc).__name__}: {exc}", limit=200)
+            failed.append((text_safe(target.get("domain", "?"), limit=80), reason))
+            print(f"\n  [!] Recon failed: {reason}")
 
         # VirusTotal free-tier pacing: sleep BETWEEN calls only, never after
         # the final domain. Skip entirely when no VT key or delay is 0.
@@ -1546,6 +1970,12 @@ examples:
     med  = sum(1 for r in results if r["risk_label"] == "MEDIUM")
     low  = sum(1 for r in results if r["risk_label"] == "LOW")
     print(f"\n  Breakdown: {crit} critical, {high} high, {med} medium, {low} low\n")
+    if failed:
+        print(f"  [!] {len(failed)} target(s) could NOT be analysed and are "
+              "absent from the reports:")
+        for name, reason in failed:
+            print(f"        {name} — {reason}")
+        print()
 
     # ── Save outputs ─────────────────────────────────────────────────────────
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")

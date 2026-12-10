@@ -209,10 +209,7 @@ class ScanWorker(threading.Thread):
                 try:
                     info = fut.result()
                 except Exception:
-                    info = {"domain": d, "active": False, "ip_addresses": [],
-                            "ipv6_addresses": [], "name_servers": [],
-                            "mail_servers": [], "registrar": None,
-                            "creation_date": None, "updated_date": None}
+                    info = ds._empty_enrichment(d)
                 enrichment_cache[d] = info
                 done += 1
                 self.q.put(("progress", (done, total)))
@@ -259,13 +256,17 @@ class ScanWorker(threading.Thread):
         csv_path = _resolve_output(cfg["csv"], outdir)
         blocklist_path = _resolve_output(cfg["blocklist_csv"], outdir)
         delta_path = _resolve_output(cfg["delta_csv"], outdir)
+        # The monitored domain's own addresses are never block indicators.
+        own_ips = (ds.own_addresses(full_domain)
+                   if (csv_path or blocklist_path) else set())
         if csv_path:
             rows = ds.save_siem_csv(enriched, full_domain, csv_path,
-                                    cfg["active_only"])
+                                    cfg["active_only"], own_ips)
             saved.append(f"SIEM CSV    : {csv_path} ({rows} rows)")
         if blocklist_path:
             rows = ds.save_blocklist_csv(enriched, full_domain,
-                                         blocklist_path, cfg["active_only"])
+                                         blocklist_path, cfg["active_only"],
+                                         own_ips)
             saved.append(f"Blocklist   : {blocklist_path} ({rows} IOCs)")
         if delta_path and delta:
             rows = ds.save_delta_csv(delta, full_domain, delta_path)
