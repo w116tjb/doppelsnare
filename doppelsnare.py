@@ -21,8 +21,11 @@ Dependencies:
 
 import argparse
 import csv
+import ipaddress
 import json
+import re
 import os
+import sys
 import concurrent.futures
 from datetime import datetime
 
@@ -33,7 +36,10 @@ from datetime import datetime
 from doppelsnare_common import (
     HAS_DNS,
     HAS_WHOIS,
+    blockable_ip,
+    csv_safe_row,
     parse_domain,
+    text_safe,
     resolve as _resolve,
     socket_resolve as _socket_resolve,
     whois_lookup as _whois_lookup,
@@ -122,12 +128,68 @@ def load_keywords(filepath: str) -> list[str]:
     keywords: list[str] = []
     if not os.path.exists(filepath):
         return keywords
-    with open(filepath, "r", encoding="utf-8") as fh:
+    with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             word = line.strip().lower()
-            if word and not word.startswith("#"):
+            if not word or word.startswith("#"):
+                continue
+            # A keyword becomes part of a DNS label in every generated
+            # variant, and from there a row in reports and blocklists. Only
+            # label characters are accepted; anything else is skipped.
+            if _KEYWORD_RE.match(word):
                 keywords.append(word)
+            else:
+                print(f"  [!] Ignoring invalid keyword: {text_safe(word, limit=60)!r}")
     return keywords
+
+
+_KEYWORD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def load_ip_allowlist(filepath: str) -> list:
+    """
+    Load addresses / CIDR ranges that must never be emitted as block
+    indicators (one per line, '#' comments). Returns ip_network objects.
+    """
+    nets: list = []
+    if not filepath or not os.path.exists(filepath):
+        return nets
+    with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            entry = line.split("#", 1)[0].strip()
+            if not entry:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(entry, strict=False))
+            except ValueError:
+                print(f"  [!] Ignoring invalid IP allowlist entry: {text_safe(entry, limit=60)!r}")
+    return nets
+
+
+def own_addresses(domain: str) -> set[str]:
+    """Current A/AAAA addresses of the monitored domain itself."""
+    ips = set(_resolve(domain, "A") or _socket_resolve(domain))
+    ips |= set(_resolve(domain, "AAAA"))
+    return ips
+
+
+def ip_is_blockable(ip: str, protected_ips=frozenset(), protected_nets=()) -> bool:
+    """
+    May `ip` be published as a block indicator?
+
+    The addresses of a lookalike domain are chosen by whoever registered it.
+    Loopback, private, link-local and other non-global addresses are refused,
+    as are the monitored brand's own addresses and anything the operator
+    allowlisted, so pointing a lookalike at them cannot make the blocklist
+    cut off the organisation's own infrastructure.
+    """
+    if not blockable_ip(ip, protected_ips):
+        return False
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    return not any(addr.version == n.version and addr in n for n in protected_nets)
 
 
 def load_allowlist(filepath: str) -> set[str]:
@@ -255,13 +317,21 @@ def generate_idn_homograph(name: str, tld: str) -> set[str]:
         replacements = HOMOGRAPH_MAP.get(ch, [])
         for repl in replacements:
             unicode_name = name[:i] + repl + name[i + 1:]
-            v.add(f"{unicode_name}.{tld}")          # Unicode display form
-            # Also emit punycode form (what resolvers actually see)
+            # Punycode form (what resolvers actually see)
             try:
                 label = unicode_name.encode("idna").decode("ascii")
-                v.add(f"{label}.{tld}")
             except (UnicodeError, UnicodeDecodeError):
-                pass
+                label = None
+            # Some look-alike codepoints (e.g. U+217C SMALL ROMAN NUMERAL
+            # FIFTY) are folded by IDNA compatibility mapping back to the
+            # plain ASCII letter. Such a "variant" IS the target domain: it
+            # would resolve, and the brand would be reported as its own
+            # homograph attack. Skip anything that folds back to the original.
+            if label is not None and label == name.lower():
+                continue
+            v.add(f"{unicode_name}.{tld}")          # Unicode display form
+            if label is not None:
+                v.add(f"{label}.{tld}")
 
     return v
 
@@ -372,15 +442,11 @@ def generate_phishing(name: str, tld: str, keywords: list[str]) -> set[str]:
 # doppelsnare_common as _whois_lookup at the top of this module.
 
 
-def enrich_domain(domain: str) -> dict:
-    """
-    Perform full DNS + WHOIS enrichment for one domain.
-    Returns a dict with keys: domain, active, ip_addresses, ipv6_addresses,
-    name_servers, mail_servers, registrar, creation_date, updated_date.
-    """
-    info: dict = {
+def _empty_enrichment(domain: str) -> dict:
+    return {
         "domain":         domain,
         "active":         False,
+        "resolves":       False,
         "ip_addresses":   [],
         "ipv6_addresses": [],
         "name_servers":   [],
@@ -390,17 +456,38 @@ def enrich_domain(domain: str) -> dict:
         "updated_date":   None,
     }
 
-    # A records — primary activity probe
-    ips = _resolve(domain, "A") or _socket_resolve(domain)
-    if not ips:
-        return info   # not registered / not resolving
 
-    info["active"]          = True
-    info["ip_addresses"]    = ips
-    info["ipv6_addresses"]  = _resolve(domain, "AAAA")
-    info["name_servers"]    = _resolve(domain, "NS")
+def enrich_domain(domain: str) -> dict:
+    """
+    Perform full DNS + WHOIS enrichment for one domain.
+    Returns a dict with keys: domain, active, resolves, ip_addresses,
+    ipv6_addresses, name_servers, mail_servers, registrar, creation_date,
+    updated_date.
+
+    `active` means the domain exists in DNS in any form — address, mail or
+    delegation records. A lookalike used only for email needs an MX record and
+    nothing else, so deciding activity from the A record alone reported the
+    most dangerous (BEC) configuration as "inactive / unregistered".
+    `resolves` is the narrower "has an A/AAAA record" (serves web content).
+    """
+    info = _empty_enrichment(domain)
+
+    ips  = _resolve(domain, "A") or _socket_resolve(domain)
+    ipv6 = _resolve(domain, "AAAA")
     # MX records — mail capability is a critical BEC/phishing indicator
-    info["mail_servers"]    = _resolve(domain, "MX")
+    mx   = _resolve(domain, "MX")
+    ns   = _resolve(domain, "NS")
+
+    if not (ips or ipv6 or mx or ns):
+        return info   # not registered / nothing published
+
+    # Record data is written by the domain's operator.
+    info["active"]          = True
+    info["resolves"]        = bool(ips or ipv6)
+    info["ip_addresses"]    = ips
+    info["ipv6_addresses"]  = ipv6
+    info["name_servers"]    = [text_safe(n, limit=300) for n in ns]
+    info["mail_servers"]    = [text_safe(m, limit=300) for m in mx]
 
     # WHOIS — registrar, registration dates
     whois_data = _whois_lookup(domain)
@@ -423,9 +510,27 @@ def load_baseline(filepath: str) -> dict:
         return {}
     try:
         with open(filepath, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except (json.JSONDecodeError, IOError):
+            data = json.load(fh)
+    except (ValueError, OSError):
         return {}
+    # The baseline is re-read on every run and may have been edited or
+    # replaced; accept only the expected shape.
+    if not isinstance(data, dict):
+        return {}
+    active = data.get("active_domains", {})
+    if not isinstance(active, dict):
+        active = {}
+    data["active_domains"] = {
+        str(k): v for k, v in active.items() if isinstance(v, dict)
+    }
+    return data
+
+
+def _as_list(value) -> list[str]:
+    """A baseline field that should be a list of strings, whatever it holds."""
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    return []
 
 
 def save_baseline(
@@ -455,6 +560,7 @@ def save_baseline(
                 "detection_type":  dtype,
                 "ip_addresses":    info["ip_addresses"],
                 "ipv6_addresses":  info["ipv6_addresses"],
+                "resolves":        info.get("resolves", bool(info["ip_addresses"])),
                 "name_servers":    info["name_servers"],
                 "mail_servers":    info["mail_servers"],
                 "registrar":       info["registrar"],
@@ -474,8 +580,8 @@ def save_baseline(
         "active_domains": active_map,
     }
 
-    with open(filepath, "w", encoding="utf-8") as fh:
-        json.dump(baseline, fh, indent=2, ensure_ascii=False)
+    with open(filepath, "w", encoding="utf-8", errors="backslashreplace") as fh:
+        json.dump(baseline, fh, indent=2, ensure_ascii=False, default=str)
 
 
 def compare_with_baseline(
@@ -528,10 +634,10 @@ def compare_with_baseline(
         prev = prev_domains[d]
         removed.append({
             "domain":         d,
-            "detection_type": prev.get("detection_type", "Unknown"),
-            "ip_addresses":   prev.get("ip_addresses", []),
-            "first_seen":     prev.get("first_seen", ""),
-            "last_seen":      prev.get("last_seen", ""),
+            "detection_type": str(prev.get("detection_type") or "Unknown"),
+            "ip_addresses":   _as_list(prev.get("ip_addresses", [])),
+            "first_seen":     str(prev.get("first_seen") or ""),
+            "last_seen":      str(prev.get("last_seen") or ""),
         })
 
     # ── CHANGED vs PERSISTENT: in both ───────────────────────────────────────
@@ -540,13 +646,17 @@ def compare_with_baseline(
         curr = current[d]
 
         changes: list[str] = []
-        if set(curr["ip_addresses"]) != set(prev.get("ip_addresses", [])):
+        prev_ips = _as_list(prev.get("ip_addresses", [])) + _as_list(prev.get("ipv6_addresses", []))
+        curr_ips = list(curr["ip_addresses"]) + list(curr.get("ipv6_addresses", []))
+        # IPv6 is compared too: moving a lookalike to new AAAA hosting is an
+        # infrastructure change exactly as a new A record is.
+        if set(curr_ips) != set(prev_ips):
             changes.append("ip")
-        if set(curr["mail_servers"]) != set(prev.get("mail_servers", [])):
+        if set(curr["mail_servers"]) != set(_as_list(prev.get("mail_servers", []))):
             changes.append("mx")
-        if (curr["registrar"] or "") != (prev.get("registrar") or ""):
+        if str(curr["registrar"] or "") != str(prev.get("registrar") or ""):
             changes.append("registrar")
-        if set(curr["name_servers"]) != set(prev.get("name_servers", [])):
+        if set(curr["name_servers"]) != set(_as_list(prev.get("name_servers", []))):
             changes.append("ns")
 
         if changes:
@@ -554,15 +664,15 @@ def compare_with_baseline(
                 "domain":         d,
                 "detection_type": curr["_detection_type"],
                 "changes":        changes,
-                "prev_ips":       prev.get("ip_addresses", []),
-                "curr_ips":       curr["ip_addresses"],
-                "prev_mx":        prev.get("mail_servers", []),
+                "prev_ips":       prev_ips,
+                "curr_ips":       curr_ips,
+                "prev_mx":        _as_list(prev.get("mail_servers", [])),
                 "curr_mx":        curr["mail_servers"],
                 "prev_registrar": prev.get("registrar"),
                 "curr_registrar": curr["registrar"],
-                "prev_ns":        prev.get("name_servers", []),
+                "prev_ns":        _as_list(prev.get("name_servers", [])),
                 "curr_ns":        curr["name_servers"],
-                "first_seen":     prev.get("first_seen", ""),
+                "first_seen":     str(prev.get("first_seen") or ""),
             })
         else:
             persistent.append(d)
@@ -584,7 +694,7 @@ def print_delta_report(delta: dict) -> None:
     persist  = delta["persistent"]
 
     print(f"\n{_hr('═')}")
-    print(f"  DELTA REPORT — compared to baseline from {delta['prev_scan']}")
+    print(f"  DELTA REPORT — compared to baseline from {_t(delta['prev_scan'])}")
     print(_hr("═"))
 
     # ── NEW ──────────────────────────────────────────────────────────────────
@@ -594,15 +704,15 @@ def print_delta_report(delta: dict) -> None:
         for entry in new:
             mx_flag = " ⚠ HAS MX" if entry["has_mx"] else ""
             print(f"\n  {_hr()}")
-            print(f"  {'Domain':<16}: {entry['domain']}{mx_flag}")
-            print(f"  {'Type':<16}: {entry['detection_type']}")
+            print(f"  {'Domain':<16}: {_t(entry['domain'])}{mx_flag}")
+            print(f"  {'Type':<16}: {_t(entry['detection_type'])}")
             print(f"  {'IPv4':<16}: {_fmt_list(entry['ip_addresses'])}")
             if entry["ipv6_addresses"]:
                 print(f"  {'IPv6':<16}: {_fmt_list(entry['ipv6_addresses'])}")
             print(f"  {'Name Servers':<16}: {_fmt_list(entry['name_servers'])}")
             print(f"  {'Mail Servers':<16}: {_fmt_list(entry['mail_servers'])}")
-            print(f"  {'Registrar':<16}: {entry['registrar'] or '—'}")
-            print(f"  {'Created':<16}: {entry['creation_date'] or '—'}")
+            print(f"  {'Registrar':<16}: {_t(entry['registrar'] or '—')}")
+            print(f"  {'Created':<16}: {_t(entry['creation_date'] or '—')}")
     else:
         print(f"\n  ✅ No new active domains since last scan.")
 
@@ -612,9 +722,9 @@ def print_delta_report(delta: dict) -> None:
         print(f"  {'Active in both scans, but DNS / registration details differ.'}")
         for entry in changed:
             print(f"\n  {_hr()}")
-            print(f"  {'Domain':<16}: {entry['domain']}")
+            print(f"  {'Domain':<16}: {_t(entry['domain'])}")
             print(f"  {'Changes':<16}: {', '.join(entry['changes'])}")
-            print(f"  {'First Seen':<16}: {entry['first_seen'] or '—'}")
+            print(f"  {'First Seen':<16}: {_t(entry['first_seen'] or '—')}")
             if "ip" in entry["changes"]:
                 print(f"  {'IPs (prev)':<16}: {_fmt_list(entry['prev_ips'])}")
                 print(f"  {'IPs (curr)':<16}: {_fmt_list(entry['curr_ips'])}")
@@ -622,8 +732,8 @@ def print_delta_report(delta: dict) -> None:
                 print(f"  {'MX (prev)':<16}: {_fmt_list(entry['prev_mx'])}")
                 print(f"  {'MX (curr)':<16}: {_fmt_list(entry['curr_mx'])}")
             if "registrar" in entry["changes"]:
-                print(f"  {'Reg (prev)':<16}: {entry['prev_registrar'] or '—'}")
-                print(f"  {'Reg (curr)':<16}: {entry['curr_registrar'] or '—'}")
+                print(f"  {'Reg (prev)':<16}: {_t(entry['prev_registrar'] or '—')}")
+                print(f"  {'Reg (curr)':<16}: {_t(entry['curr_registrar'] or '—')}")
             if "ns" in entry["changes"]:
                 print(f"  {'NS (prev)':<16}: {_fmt_list(entry['prev_ns'])}")
                 print(f"  {'NS (curr)':<16}: {_fmt_list(entry['curr_ns'])}")
@@ -635,15 +745,15 @@ def print_delta_report(delta: dict) -> None:
         for entry in removed:
             lifespan = ""
             if entry.get("first_seen") and entry.get("last_seen"):
-                lifespan = f"  (seen {entry['first_seen'][:10]} → {entry['last_seen'][:10]})"
-            print(f"    {entry['domain']:<40} [{entry['detection_type']}]{lifespan}")
+                lifespan = f"  (seen {_t(entry['first_seen'][:10])} → {_t(entry['last_seen'][:10])})"
+            print(f"    {_t(entry['domain']):<40} [{_t(entry['detection_type'])}]{lifespan}")
 
     # ── PERSISTENT ───────────────────────────────────────────────────────────
     if persist:
         print(f"\n\n  🔵 PERSISTENT ({len(persist)})")
         print(f"  {'Still active and unchanged since last scan.'}")
         for d in persist:
-            print(f"    {d}")
+            print(f"    {_t(d)}")
 
     # ── Delta summary ────────────────────────────────────────────────────────
     print(f"\n{_hr()}")
@@ -670,14 +780,15 @@ def save_delta_csv(delta: dict, target_domain: str, output_file: str) -> int:
     scan_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
     row_count = 0
 
-    with open(output_file, "w", newline="", encoding="utf-8") as fh:
+    with open(output_file, "w", newline="", encoding="utf-8",
+              errors="backslashreplace") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         writer.writeheader()
 
         # New domains — highest priority
         for entry in delta["new"]:
             severity = "critical" if entry.get("has_mx") else "high"
-            writer.writerow({
+            writer.writerow(csv_safe_row({
                 "delta_status":   "NEW",
                 "domain":         entry["domain"],
                 "detection_type": entry["detection_type"],
@@ -691,12 +802,12 @@ def save_delta_csv(delta: dict, target_domain: str, output_file: str) -> int:
                 "first_seen":     scan_date,
                 "target_domain":  target_domain,
                 "scan_date":      scan_date,
-            })
+            }))
             row_count += 1
 
         # Changed domains
         for entry in delta["changed"]:
-            writer.writerow({
+            writer.writerow(csv_safe_row({
                 "delta_status":   "CHANGED",
                 "domain":         entry["domain"],
                 "detection_type": entry["detection_type"],
@@ -707,15 +818,15 @@ def save_delta_csv(delta: dict, target_domain: str, output_file: str) -> int:
                 "registrar":      entry.get("curr_registrar") or "",
                 "creation_date":  "",
                 "changes":        "|".join(entry["changes"]),
-                "first_seen":     entry.get("first_seen", ""),
+                "first_seen":     str(entry.get("first_seen") or ""),
                 "target_domain":  target_domain,
                 "scan_date":      scan_date,
-            })
+            }))
             row_count += 1
 
         # Removed domains
         for entry in delta["removed"]:
-            writer.writerow({
+            writer.writerow(csv_safe_row({
                 "delta_status":   "REMOVED",
                 "domain":         entry["domain"],
                 "detection_type": entry["detection_type"],
@@ -726,10 +837,10 @@ def save_delta_csv(delta: dict, target_domain: str, output_file: str) -> int:
                 "registrar":      "",
                 "creation_date":  "",
                 "changes":        "no_longer_active",
-                "first_seen":     entry.get("first_seen", ""),
+                "first_seen":     str(entry.get("first_seen") or ""),
                 "target_domain":  target_domain,
                 "scan_date":      scan_date,
-            })
+            }))
             row_count += 1
 
     return row_count
@@ -756,23 +867,39 @@ def _hr(char: str = "─") -> str:
     return "  " + char * COL_W
 
 
+def _t(value, limit: int = 300) -> str:
+    """Text from DNS, WHOIS or a baseline file, made safe to print."""
+    return text_safe("" if value is None else value, limit=limit)
+
+
 def _fmt_list(items: list[str]) -> str:
-    return ", ".join(items) if items else "—"
+    return ", ".join(_t(i) for i in items) if items else "—"
+
+
+def _status_note(info: dict) -> str | None:
+    """Flag domains that exist but publish no address record."""
+    if info.get("active") and not info.get("resolves", bool(info.get("ip_addresses"))):
+        if info.get("mail_servers"):
+            return "REGISTERED, NO WEB — mail-capable (MX present)"
+        return "REGISTERED, NO WEB — DNS delegation only"
+    return None
 
 
 def print_active_result(info: dict, dtype: str) -> None:
     """Print a single active-domain card to stdout."""
     print(_hr())
-    print(f"  {'Domain':<16}: {info['domain']}")
+    print(f"  {'Domain':<16}: {_t(info['domain'])}")
     print(f"  {'Type':<16}: {dtype}")
+    if _status_note(info):
+        print(f"  {'Status':<16}: {_status_note(info)}")
     print(f"  {'IPv4':<16}: {_fmt_list(info['ip_addresses'])}")
     if info["ipv6_addresses"]:
         print(f"  {'IPv6':<16}: {_fmt_list(info['ipv6_addresses'])}")
     print(f"  {'Name Servers':<16}: {_fmt_list(info['name_servers'])}")
     print(f"  {'Mail Servers':<16}: {_fmt_list(info['mail_servers'])}")
-    print(f"  {'Registrar':<16}: {info['registrar'] or '—'}")
-    print(f"  {'Created':<16}: {info['creation_date'] or '—'}")
-    print(f"  {'Updated':<16}: {info['updated_date'] or '—'}")
+    print(f"  {'Registrar':<16}: {_t(info['registrar'] or '—')}")
+    print(f"  {'Created':<16}: {_t(info['creation_date'] or '—')}")
+    print(f"  {'Updated':<16}: {_t(info['updated_date'] or '—')}")
 
 
 def save_txt_report(
@@ -783,7 +910,7 @@ def save_txt_report(
 ) -> None:
     """Write a full text report (all variants + enrichment for active ones)."""
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with open(output_file, "w", encoding="utf-8") as fh:
+    with open(output_file, "w", encoding="utf-8", errors="backslashreplace") as fh:
         fh.write("=" * 72 + "\n")
         fh.write("  DOPPELSNARE — LOOKALIKE DOMAIN DETECTION REPORT\n")
         fh.write(f"  Target    : {target}\n")
@@ -815,20 +942,22 @@ def save_txt_report(
             if active:
                 fh.write("\n  ● ACTIVE DOMAINS\n")
                 for info in active:
-                    fh.write(f"\n    Domain      : {info['domain']}\n")
+                    fh.write(f"\n    Domain      : {_t(info['domain'])}\n")
+                    if _status_note(info):
+                        fh.write(f"    Status      : {_status_note(info)}\n")
                     fh.write(f"    IPv4        : {_fmt_list(info['ip_addresses'])}\n")
                     if info["ipv6_addresses"]:
                         fh.write(f"    IPv6        : {_fmt_list(info['ipv6_addresses'])}\n")
                     fh.write(f"    Name Servers: {_fmt_list(info['name_servers'])}\n")
                     fh.write(f"    Mail Servers: {_fmt_list(info['mail_servers'])}\n")
-                    fh.write(f"    Registrar   : {info['registrar'] or '—'}\n")
-                    fh.write(f"    Created     : {info['creation_date'] or '—'}\n")
-                    fh.write(f"    Updated     : {info['updated_date'] or '—'}\n")
+                    fh.write(f"    Registrar   : {_t(info['registrar'] or '—')}\n")
+                    fh.write(f"    Created     : {_t(info['creation_date'] or '—')}\n")
+                    fh.write(f"    Updated     : {_t(info['updated_date'] or '—')}\n")
 
             if passive:
                 fh.write(f"\n  ○ INACTIVE / UNREGISTERED ({len(passive)} domains)\n")
                 for info in passive:
-                    fh.write(f"    {info['domain']}\n")
+                    fh.write(f"    {_t(info['domain'])}\n")
 
 
 def save_siem_csv(
@@ -836,9 +965,14 @@ def save_siem_csv(
     target_domain: str,
     output_file:   str,
     active_only:   bool = False,
+    protected_ips=frozenset(),
+    protected_nets=(),
 ) -> int:
     """
     Write a SIEM-optimized CSV lookup table.
+
+    `ip_blockable` is "false" for addresses that must not be used as a block
+    or alert key on their own (non-routable, the brand's own, allowlisted).
 
     Design decisions for SIEM import:
       • Denormalised: one row per (domain, ip) pair so the table can be
@@ -869,12 +1003,14 @@ def save_siem_csv(
         "updated_date",
         "target_domain",
         "scan_date",
+        "ip_blockable",      # appended last so existing column positions hold
     ]
 
     scan_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
     row_count = 0
 
-    with open(output_file, "w", newline="", encoding="utf-8") as fh:
+    with open(output_file, "w", newline="", encoding="utf-8",
+              errors="backslashreplace") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         writer.writeheader()
 
@@ -905,9 +1041,9 @@ def save_siem_csv(
                     "severity":       severity,
                     "name_servers":   "|".join(info["name_servers"]),
                     "mail_servers":   "|".join(info["mail_servers"]),
-                    "registrar":      info["registrar"] or "",
-                    "creation_date":  info["creation_date"] or "",
-                    "updated_date":   info["updated_date"] or "",
+                    "registrar":      str(info["registrar"] or ""),
+                    "creation_date":  str(info["creation_date"] or ""),
+                    "updated_date":   str(info["updated_date"] or ""),
                     "target_domain":  target_domain,
                     "scan_date":      scan_date,
                 }
@@ -921,11 +1057,18 @@ def save_siem_csv(
 
                 if all_ips:
                     for ip, ver in all_ips:
-                        writer.writerow({**common, "ip": ip, "ip_version": ver})
+                        ok = ip_is_blockable(ip, protected_ips, protected_nets)
+                        writer.writerow(csv_safe_row({
+                            **common, "ip": ip, "ip_version": ver,
+                            "ip_blockable": str(ok).lower(),
+                        }))
                         row_count += 1
                 else:
-                    # Inactive — still emit a row so the domain appears in the table
-                    writer.writerow({**common, "ip": "", "ip_version": ""})
+                    # No address record — still emit a row so the domain
+                    # appears in the table
+                    writer.writerow(csv_safe_row({
+                        **common, "ip": "", "ip_version": "", "ip_blockable": "",
+                    }))
                     row_count += 1
 
     return row_count
@@ -936,6 +1079,8 @@ def save_blocklist_csv(
     target_domain: str,
     output_file:   str,
     active_only:   bool = True,
+    protected_ips=frozenset(),
+    protected_nets=(),
 ) -> int:
     """
     Write a minimal domain+IP blocklist CSV suitable for direct import
@@ -943,12 +1088,19 @@ def save_blocklist_csv(
 
     Columns: indicator, indicator_type, detection_type, target_domain
     Each unique domain and each unique IP is its own row.
+
+    IP rows are emitted only for addresses that pass ip_is_blockable():
+    globally routable, not one of `protected_ips` (the monitored brand's own
+    addresses) and not inside `protected_nets` (--ip-allowlist). The domain
+    row is always emitted. Note that a lookalike can still sit behind a
+    shared CDN / hosting address; review IP indicators before enforcing them.
     """
     fields = ["indicator", "indicator_type", "detection_type", "target_domain"]
     seen: set[str] = set()
     row_count = 0
 
-    with open(output_file, "w", newline="", encoding="utf-8") as fh:
+    with open(output_file, "w", newline="", encoding="utf-8",
+              errors="backslashreplace") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
         writer.writeheader()
 
@@ -960,24 +1112,27 @@ def save_blocklist_csv(
                 d = info["domain"]
                 if d not in seen:
                     seen.add(d)
-                    writer.writerow({
+                    writer.writerow(csv_safe_row({
                         "indicator":      d,
                         "indicator_type": "domain",
                         "detection_type": dtype,
                         "target_domain":  target_domain,
-                    })
+                    }))
                     row_count += 1
                 # IP rows
                 for ip in info["ip_addresses"] + info["ipv6_addresses"]:
-                    if ip not in seen:
-                        seen.add(ip)
-                        writer.writerow({
-                            "indicator":      ip,
-                            "indicator_type": "ipv4" if ":" not in ip else "ipv6",
-                            "detection_type": dtype,
-                            "target_domain":  target_domain,
-                        })
-                        row_count += 1
+                    if ip in seen:
+                        continue
+                    seen.add(ip)
+                    if not ip_is_blockable(ip, protected_ips, protected_nets):
+                        continue
+                    writer.writerow(csv_safe_row({
+                        "indicator":      ip,
+                        "indicator_type": "ipv4" if ":" not in ip else "ipv6",
+                        "detection_type": dtype,
+                        "target_domain":  target_domain,
+                    }))
+                    row_count += 1
 
     return row_count
 
@@ -1028,7 +1183,17 @@ examples:
         help="Skip baseline comparison and do not save a baseline file")
     ap.add_argument("--delta-csv", metavar="FILE",
         help="Save delta report (new/changed/removed) as CSV for SIEM alerting")
+    ap.add_argument("--ip-allowlist", metavar="FILE", default=None,
+        help="IPs / CIDR ranges (one per line) never to emit as block indicators. "
+             "The target domain's own addresses are always protected.")
     args = ap.parse_args()
+
+    # Never let an unencodable character abort a run part-way through.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
 
     # ── Header ────────────────────────────────────────────────────────────────
     print(BANNER)
@@ -1160,11 +1325,7 @@ examples:
             try:
                 enrichment_cache[d] = fut.result()
             except Exception:
-                enrichment_cache[d] = {"domain": d, "active": False,
-                                       "ip_addresses": [], "ipv6_addresses": [],
-                                       "name_servers": [], "mail_servers": [],
-                                       "registrar": None, "creation_date": None,
-                                       "updated_date": None}
+                enrichment_cache[d] = _empty_enrichment(d)
     print()  # newline after progress bar
 
     # Map cached results back to each category that generated the domain.
@@ -1230,12 +1391,22 @@ examples:
     save_txt_report(all_generated, enriched, full_domain, out_txt)
     print(f"  [+] Text report      : {out_txt}")
 
+    # Addresses that must never become block indicators: the monitored
+    # domain's own, plus anything in --ip-allowlist.
+    protected_ips: set[str] = set()
+    protected_nets: list = []
+    if args.csv or args.blocklist_csv:
+        protected_ips = own_addresses(full_domain)
+        protected_nets = load_ip_allowlist(args.ip_allowlist) if args.ip_allowlist else []
+
     if args.csv:
-        rows = save_siem_csv(enriched, full_domain, args.csv, args.active_only)
+        rows = save_siem_csv(enriched, full_domain, args.csv, args.active_only,
+                             protected_ips, protected_nets)
         print(f"  [+] SIEM lookup CSV  : {args.csv}  ({rows} rows)")
 
     if args.blocklist_csv:
-        rows = save_blocklist_csv(enriched, full_domain, args.blocklist_csv, args.active_only)
+        rows = save_blocklist_csv(enriched, full_domain, args.blocklist_csv,
+                                  args.active_only, protected_ips, protected_nets)
         print(f"  [+] Blocklist CSV    : {args.blocklist_csv}  ({rows} indicators)")
 
     if args.delta_csv and delta:
